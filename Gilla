@@ -1,0 +1,426 @@
+--[[ GorillaVR / Limbs R15
+     - Personagem sem pernas (ocultas localmente)
+     - Botões "L ARM" e "R arm" na tela controlam cada braço
+     - Botão de câmera alterna 3ª <-> 1ª pessoa
+     - Controles padrão de andar/pular desativados
+     - Locomoção: mãos agarram/empurram superfícies na mira
+     - Pular: mirar no chão (para baixo) e segurar os dois braços
+     - Cabeça e torso acompanham a mira
+     SOMENTE LOCAL (RenderStepped na sua máquina)
+]]
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+local CFG = {
+	PushStrength  = 8,      -- força do "puxão" dos braços
+	MaxPushSpeed  = 45,     -- velocidade máxima aplicada pelo braço
+	ClimbReach    = 8,      -- alcance para agarrar uma superfície
+	JumpSpeed     = 55,     -- impulso do pulo
+	JumpRange     = 6,      -- distância máxima do ponto de mira p/ pular
+	LookMaxDeg    = 70,     -- giro máximo da cabeça
+	TorsoMaxDeg   = 45,     -- giro máximo do torso
+	HandSpacing   = 0.8,    -- distância lateral entre as mãos
+}
+
+local S = {
+	char        = nil,
+	hum         = nil,
+	root        = nil,
+	torso       = nil,
+	head        = nil,
+	joints      = {},
+	baseC0      = {},
+	axis        = {},
+	hands       = {},
+	handPos     = { Left = Vector3.new(), Right = Vector3.new() },
+	handTarget  = { Left = Vector3.new(), Right = Vector3.new() },
+	grab        = { Left = false, Right = false },
+	btn         = { Left = false, Right = false },
+	jumpLocked  = false,
+	firstPerson = false,
+	pointer     = UserInputService:GetMouseLocation(),
+}
+
+--------------------------------------------------------------------------------
+-- util
+--------------------------------------------------------------------------------
+
+local function clampDir(baseDirWorld, targetDirWorld, maxDeg)
+	local a = baseDirWorld
+	if a.Magnitude < 1e-4 then return Vector3.new(0, 0, -1) end
+	a = a.Unit
+	local b = targetDirWorld
+	if b.Magnitude < 1e-4 then return a end
+	b = b.Unit
+	local ang = math.acos(math.clamp(a:Dot(b), -1, 1))
+	local maxAng = math.rad(maxDeg)
+	if ang <= maxAng then return b end
+	local ax = a:Cross(b)
+	if ax.Magnitude < 1e-4 then return a end
+	return CFrame.fromAxisAngle(ax.Unit, maxAng) * a
+end
+
+-- gira a junta Motor6D para que o eixo do membro aponte para worldDir
+local function rotateJoint(jname, worldDir, maxDeg)
+	local j      = S.joints[jname]
+	local baseC0 = S.baseC0[jname]
+	local axisL  = S.axis[jname]
+	if not j or not baseC0 or not axisL then return end
+	if worldDir.Magnitude < 1e-4 then return end
+
+	local baseW    = j.Part0.CFrame * baseC0
+	local worldAx  = baseW:VectorToWorldSpace(axisL)
+	local wanted   = worldDir
+	if maxDeg then
+		wanted = clampDir(worldAx, worldDir, maxDeg)
+	end
+	if wanted.Magnitude < 1e-4 then return end
+
+	local dirLocal = baseW:VectorToObjectSpace(wanted.Unit)
+	local dot      = math.clamp(axisL:Dot(dirLocal), -1, 1)
+	local rot
+	if dot > 0.99995 then
+		rot = CFrame.new()
+	elseif dot < -0.99995 then
+		rot = CFrame.fromAxisAngle(Vector3.new(1, 0, 0), math.pi)
+	else
+		local ax = axisL:Cross(dirLocal).Unit
+		rot = CFrame.fromAxisAngle(ax, math.acos(dot))
+	end
+	j.C0 = baseC0 * rot
+end
+
+--------------------------------------------------------------------------------
+-- setup do personagem
+--------------------------------------------------------------------------------
+
+local function disableControls()
+	pcall(function()
+		local pm = require(player.PlayerScripts:WaitForChild("PlayerModule"))
+		pm:GetControls():Disable()
+	end)
+end
+
+local function stopAnimations(hum)
+	local char = hum.Parent
+	local animate = char and char:FindFirstChild("Animate")
+	if animate then animate.Disabled = true end
+	for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
+		track:Stop(0)
+	end
+	hum.AnimationPlayed:Connect(function(track)
+		track:Stop(0)
+	end)
+end
+
+local function hideLegs(char)
+	for _, name in ipairs({
+		"LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+		"RightUpperLeg", "RightLowerLeg", "RightFoot",
+	}) do
+		local p = char:FindFirstChild(name)
+		if p and p:IsA("BasePart") then
+			p.Transparency = 1
+			for _, d in ipairs(p:GetDescendants()) do
+				if d:IsA("Decal") or d:IsA("Texture") then
+					d.Transparency = 1
+				end
+			end
+		end
+	end
+end
+
+local function setupCharacter(char)
+	S.char  = char
+	S.hum   = char:WaitForChild("Humanoid", 10)
+	S.root  = char:WaitForChild("HumanoidRootPart", 10)
+	S.torso = char:WaitForChild("UpperTorso", 10)
+	S.head  = char:WaitForChild("Head", 10)
+	if not (S.hum and S.root and S.torso and S.head) then return end
+	if S.hum.RigType ~= Enum.HumanoidRigType.R15 then
+		warn("[GorillaVR] personagem não é R15, script pode falhar")
+	end
+
+	S.joints, S.baseC0, S.axis, S.hands = {}, {}, {}, {}
+	S.grab.Left, S.grab.Right = false, false
+	S.btn.Left, S.btn.Right = false, false
+	S.jumpLocked = false
+
+	S.hum.AutoRotate = false
+
+	disableControls()
+	stopAnimations(S.hum)
+	hideLegs(char)
+
+	RunService.Heartbeat:Wait() -- pose estável
+
+	local handL = char:FindFirstChild("LeftHand")
+	local handR = char:FindFirstChild("RightHand")
+	S.hands.Left, S.hands.Right = handL, handR
+
+	local shoulderL, shoulderR
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("Motor6D") then
+			if d.Name == "LeftShoulder" then
+				shoulderL = d
+			elseif d.Name == "RightShoulder" then
+				shoulderR = d
+			end
+		end
+	end
+
+	local function register(jname, j, dirWorld)
+		if not j then return end
+		S.joints[jname]  = j
+		S.baseC0[jname]  = j.C0
+		local w = j.Part0.CFrame * j.C0
+		if dirWorld then
+			S.axis[jname] = w:VectorToObjectSpace(dirWorld.Unit)
+		end
+	end
+
+	local function armAxis(j, hand)
+		if not j then return nil end
+		local w = j.Part0.CFrame * j.C0
+		if hand then
+			return hand.CFrame.Position - w.Position
+		end
+		return Vector3.new(0, -1, 0)
+	end
+
+	register("LeftShoulder",  shoulderL, armAxis(shoulderL, handL))
+	register("RightShoulder", shoulderR, armAxis(shoulderR, handR))
+
+	local neck
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("Motor6D") and d.Name == "Neck" then neck = d break end
+	end
+	register("Neck", neck, S.head.CFrame.LookVector)
+
+	local waist
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("Motor6D") and d.Name == "Waist" then waist = d break end
+	end
+	register("Waist", waist, S.torso.CFrame.LookVector)
+end
+
+player.CharacterAdded:Connect(function(char)
+	task.wait(0.15)
+	setupCharacter(char)
+end)
+
+task.spawn(function()
+	if player.Character then
+		setupCharacter(player.Character)
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- UI
+--------------------------------------------------------------------------------
+
+local function makeButton(text, size, pos, color)
+	local b = Instance.new("TextButton")
+	b.Size                 = UDim2.fromOffset(size.X, size.Y)
+	b.Position             = pos
+	b.BackgroundColor3     = color
+	b.BackgroundTransparency = 0.25
+	b.TextColor3           = Color3.fromRGB(255, 255, 255)
+	b.Font                 = Enum.Font.GothamBold
+	b.TextScaled           = true
+	b.Text                 = text
+	b.ZIndex               = 5
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 18)
+	c.Parent = b
+
+	local s = Instance.new("UIStroke")
+	s.Thickness    = 2
+	s.Color        = Color3.fromRGB(255, 255, 255)
+	s.Transparency = 0.6
+	s.Parent       = b
+
+	return b
+end
+
+local gui
+if gethui then
+	local ok, h = pcall(gethui)
+	if ok then gui = Instance.new("ScreenGui") gui.Parent = h end
+end
+if not gui then
+	gui = Instance.new("ScreenGui")
+	gui.Parent = player:WaitForChild("PlayerGui")
+end
+gui.Name            = "GorillaLimbsUI"
+gui.ResetOnSpawn    = false
+gui.IgnoreGuiInset  = false
+gui.DisplayOrder    = 10
+gui.ZIndexBehavior  = Enum.ZIndexBehavior.Sibling
+
+local btnL = makeButton("L ARM", Vector2.new(120, 120), UDim2.new(0, 24, 1, -150), Color3.fromRGB(38, 140, 255))
+btnL.Parent = gui
+
+local btnR = makeButton("R arm", Vector2.new(120, 120), UDim2.new(1, -144, 1, -150), Color3.fromRGB(38, 200, 120))
+btnR.Parent = gui
+
+local btnCam = makeButton("3ª PESSOA", Vector2.new(140, 54), UDim2.new(1, -164, 0, 70), Color3.fromRGB(60, 60, 80))
+btnCam.Parent = gui
+
+local function bindHold(btn, onDown, onUp)
+	btn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			onDown()
+		end
+	end)
+	btn.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			onUp()
+		end
+	end)
+end
+
+bindHold(btnL,
+	function() S.btn.Left  = true end,
+	function() S.btn.Left  = false end
+)
+bindHold(btnR,
+	function() S.btn.Right = true end,
+	function() S.btn.Right = false end
+)
+
+local function applyCameraMode()
+	if S.firstPerson then
+		player.CameraMode = Enum.CameraMode.LockFirstPerson
+		btnCam.Text       = "1ª PESSOA"
+	else
+		player.CameraMode = Enum.CameraMode.Classic
+		btnCam.Text       = "3ª PESSOA"
+	end
+end
+applyCameraMode()
+
+btnCam.Activated:Connect(function()
+	S.firstPerson = not S.firstPerson
+	applyCameraMode()
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch then
+		S.pointer = Vector2.new(input.Position.X, input.Position.Y)
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- loop principal
+--------------------------------------------------------------------------------
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType    = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater   = true
+
+local SIDES = { Left = "LeftShoulder", Right = "RightShoulder" }
+
+RunService.RenderStepped:Connect(function(_dt)
+	local char, torso, root, hum, head = S.char, S.torso, S.root, S.hum, S.head
+	if not char or not char.Parent or not torso or not root or not hum or not head then
+		return
+	end
+
+	rayParams.FilterDescendantsInstances = { char }
+
+	local ray = camera:ViewportPointToRay(S.pointer.X, S.pointer.Y)
+	local hit = Workspace:Raycast(ray.Origin, ray.Direction * 500, rayParams)
+
+	local aimPoint
+	if hit then
+		aimPoint = hit.Position
+	else
+		aimPoint = ray.Origin + ray.Direction * 30
+	end
+
+	local rightVec = camera.CFrame.RightVector
+	local targets = {
+		Left  = aimPoint + rightVec * CFG.HandSpacing,
+		Right = aimPoint - rightVec * CFG.HandSpacing,
+	}
+
+	-- braços
+	for side, jname in pairs(SIDES) do
+		local j = S.joints[jname]
+		local targetPos = targets[side]
+		if j then
+			local baseW       = j.Part0.CFrame * S.baseC0[jname]
+			local shoulderPos = baseW.Position
+			local toTarget    = targetPos - shoulderPos
+
+			if toTarget.Magnitude > 0.05 then
+				rotateJoint(jname, toTarget)
+			end
+
+			S.handTarget[side] = targetPos
+			local hand = S.hands[side]
+			if hand and hand.Parent then
+				S.handPos[side] = hand.CFrame.Position
+			else
+				S.handPos[side] = shoulderPos
+			end
+
+			S.grab[side] = (hit ~= nil) and (toTarget.Magnitude <= CFG.ClimbReach)
+		else
+			S.grab[side] = false
+		end
+	end
+
+	-- cabeça e torso seguem a mira
+	rotateJoint("Neck",  aimPoint - head.Position,  CFG.LookMaxDeg)
+	rotateJoint("Waist", aimPoint - torso.Position, CFG.TorsoMaxDeg)
+
+	-- locomoção estilo gorila
+	local vel   = root.AssemblyLinearVelocity
+	local push  = Vector3.new()
+	for side in pairs(SIDES) do
+		if S.btn[side] and S.grab[side] then
+			push += (S.handTarget[side] - S.handPos[side])
+		end
+	end
+
+	if push.Magnitude > 0.001 then
+		local pv = Vector3.new(push.X, math.max(push.Y, 0), push.Z) * CFG.PushStrength
+		if pv.Magnitude > CFG.MaxPushSpeed then
+			pv = pv.Unit * CFG.MaxPushSpeed
+		end
+		local newY
+		if push.Y > 0.2 then
+			newY = pv.Y
+		else
+			newY = vel.Y
+		end
+		root.AssemblyLinearVelocity = Vector3.new(pv.X, newY, pv.Z)
+	end
+
+	-- pulo: mirar para baixo no chão segurando os dois braços
+	if S.btn.Left and S.btn.Right and hit
+		and ray.Direction.Y < -0.55
+		and hit.Normal.Y > 0.6
+		and (hit.Position - root.Position).Magnitude <= CFG.JumpRange
+	then
+		if not S.jumpLocked then
+			S.jumpLocked = true
+			local cur = root.AssemblyLinearVelocity
+			root.AssemblyLinearVelocity = Vector3.new(cur.X, CFG.JumpSpeed, cur.Z)
+		end
+	else
+		S.jumpLocked = false
+	end
+end)
