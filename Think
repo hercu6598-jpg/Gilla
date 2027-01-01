@@ -1,0 +1,443 @@
+-- gorila arms (R15) | delta / LocalScript
+-- rodar de novo reinicia o script
+-- v2: animações r15 pra os outros jogadores verem
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local StarterGui = game:GetService("StarterGui")
+
+local player = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+if env.GorilaOff then pcall(env.GorilaOff) end
+
+-- ajustes
+local FORCA = 0.22        -- força do empurrão
+local MAX_H = 32          -- velocidade máxima pro lado/frente
+local MAX_V = 55          -- velocidade máxima do pulo
+local ALCANCE = 1.5       -- alcance da mão pra grudar
+local DIST_3P = 10        -- distância da câmera em 3ª pessoa
+
+local PERNAS = {"LeftUpperLeg","LeftLowerLeg","LeftFoot","RightUpperLeg","RightLowerLeg","RightFoot"}
+local BRACOS = {"LeftUpperArm","LeftLowerArm","LeftHand","RightUpperArm","RightLowerArm","RightHand"}
+
+local conns = {}
+local rig = nil
+local primeiraPessoa = true
+local arms = { Left = { side = -1 }, Right = { side = 1 } }
+local antigo = {
+	mode = player.CameraMode,
+	min = player.CameraMinZoomDistance,
+	max = player.CameraMaxZoomDistance,
+}
+
+local function connect(signal, fn)
+	local c = signal:Connect(fn)
+	table.insert(conns, c)
+	return c
+end
+
+---------------------------------------------------------------- GUI
+local gui = Instance.new("ScreenGui")
+gui.Name = "GorilaArms"
+gui.ResetOnSpawn = false
+gui.Parent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
+
+local function corner(obj, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = radius
+	c.Parent = obj
+end
+
+local function botaoBraco(arm, texto, x, fora, dentro)
+	local b = Instance.new("TextButton")
+	b.Text = ""
+	b.AutoButtonColor = false
+	b.AnchorPoint = Vector2.new(0.5, 0.5)
+	b.Position = UDim2.fromScale(x, 0.55)
+	b.Size = UDim2.fromScale(0.3, 0.3)
+	b.BackgroundColor3 = fora
+	b.BackgroundTransparency = 0.15
+	b.Parent = gui
+	corner(b, UDim.new(0.08, 0))
+
+	local ratio = Instance.new("UIAspectRatioConstraint")
+	ratio.AspectType = Enum.AspectType.ScaleWithParentSize
+	ratio.DominantAxis = Enum.DominantAxis.Height
+	ratio.Parent = b
+
+	local bola = Instance.new("Frame")
+	bola.AnchorPoint = Vector2.new(0.5, 0.5)
+	bola.Position = UDim2.fromScale(0.5, 0.5)
+	bola.Size = UDim2.fromScale(0.75, 0.75)
+	bola.BackgroundColor3 = dentro
+	bola.BorderSizePixel = 0
+	bola.Parent = b
+	corner(bola, UDim.new(1, 0))
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Text = texto
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 22
+	label.TextColor3 = Color3.new(0, 0, 0)
+	label.ZIndex = 2
+	label.Parent = b
+
+	connect(b.InputBegan, function(input)
+		local t = input.UserInputType
+		if arm.input or input.UserInputState ~= Enum.UserInputState.Begin then return end
+		if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
+			arm.input = input
+			arm.last = Vector2.new(input.Position.X, input.Position.Y)
+			arm.drag = Vector2.zero
+		end
+	end)
+end
+
+botaoBraco(arms.Left, "L ARM", 0.245, Color3.fromRGB(255, 176, 46), Color3.fromRGB(255, 136, 12))
+botaoBraco(arms.Right, "R ARM", 0.764, Color3.fromRGB(158, 0, 220), Color3.fromRGB(135, 0, 185))
+
+local camBtn = Instance.new("TextButton")
+camBtn.Text = "📷"
+camBtn.TextScaled = true
+camBtn.AnchorPoint = Vector2.new(1, 0)
+camBtn.Position = UDim2.new(1, -20, 0, 10)
+camBtn.Size = UDim2.fromOffset(54, 54)
+camBtn.BackgroundColor3 = Color3.new(1, 1, 1)
+camBtn.BackgroundTransparency = 0.4
+camBtn.Parent = gui
+corner(camBtn, UDim.new(0.25, 0))
+
+local function aplicarCamera()
+	if primeiraPessoa then
+		player.CameraMinZoomDistance = 0.5
+		player.CameraMaxZoomDistance = 0.5
+		player.CameraMode = Enum.CameraMode.LockFirstPerson
+	else
+		player.CameraMode = Enum.CameraMode.Classic
+		player.CameraMaxZoomDistance = DIST_3P
+		player.CameraMinZoomDistance = DIST_3P
+	end
+end
+
+connect(camBtn.Activated, function()
+	primeiraPessoa = not primeiraPessoa
+	aplicarCamera()
+end)
+
+connect(UIS.InputChanged, function(input)
+	for _, arm in arms do
+		local h = arm.input
+		if h and (input == h or (h.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement)) then
+			local pos = Vector2.new(input.Position.X, input.Position.Y)
+			arm.drag += pos - arm.last
+			arm.last = pos
+		end
+	end
+end)
+
+connect(UIS.InputEnded, function(input)
+	for _, arm in arms do
+		local h = arm.input
+		if h and (input == h or (h.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseButton1)) then
+			arm.input, arm.plant = nil, nil
+		end
+	end
+end)
+
+---------------------------------------------------------------- andar/pular
+local controls
+pcall(function()
+	controls = require(player.PlayerScripts:WaitForChild("PlayerModule", 5)):GetControls()
+end)
+
+local function controlesPadrao(ligado)
+	if controls then
+		pcall(function()
+			if ligado then controls:Enable() else controls:Disable() end
+		end)
+	end
+	pcall(function() GuiService.TouchControlsEnabled = ligado end)
+end
+
+---------------------------------------------------------------- personagem
+-- funciona com Motor6D e com AnimationConstraint (avatares novos)
+local function junta(part, nome)
+	local j = part:WaitForChild(nome)
+	local obj, prop = j, "C0"
+	if not j:IsA("Motor6D") then obj, prop = j.Attachment0, "CFrame" end
+	return { obj = obj, prop = prop, orig = obj[prop] }
+end
+
+local function restaurar()
+	local r = rig
+	if not r then return end
+	rig = nil
+	for _, t in r.anims do t:Stop(0) end
+	for _, o in r.criados do o:Destroy() end
+	r.neck.obj[r.neck.prop] = r.neck.orig
+	r.waist.obj[r.waist.prop] = r.waist.orig
+	for part, t in r.pernas do part.Transparency = t end
+	if r.animate then r.animate.Enabled = true end
+	r.hum.PlatformStand = false
+	r.hum.AutoRotate = true
+	r.hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+end
+
+local function montar(char)
+	restaurar()
+	local hum = char:WaitForChild("Humanoid")
+	if hum.RigType ~= Enum.HumanoidRigType.R15 then
+		gui.Enabled = false
+		pcall(function()
+			StarterGui:SetCore("SendNotification", { Title = "Gorila", Text = "Só funciona em R15" })
+		end)
+		return false
+	end
+	gui.Enabled = true
+
+	for _, n in BRACOS do char:WaitForChild(n) end
+	for _, n in PERNAS do char:WaitForChild(n) end
+	local root = char:WaitForChild("HumanoidRootPart")
+	local torso = char:WaitForChild("UpperTorso")
+
+	local r = {
+		char = char, hum = hum, root = root, torso = torso,
+		neck = junta(char:WaitForChild("Head"), "Neck"),
+		waist = junta(torso, "Waist"),
+		criados = {}, pernas = {}, anims = {},
+	}
+
+	local animate = char:WaitForChild("Animate", 3)
+	if animate then
+		animate.Enabled = false
+		r.animate = animate
+	end
+	-- usar o Animator que o servidor criou: é ele que replica
+	local animator = hum:WaitForChild("Animator", 5)
+	if animator then
+		for _, track in animator:GetPlayingAnimationTracks() do track:Stop() end
+
+		local function carregar(grupo, nome, idPadrao)
+			local g = animate and animate:FindFirstChild(grupo)
+			local a = g and g:FindFirstChild(nome)
+			if not a then
+				a = Instance.new("Animation")
+				a.AnimationId = "rbxassetid://" .. idPadrao
+			end
+			local ok, track = pcall(animator.LoadAnimation, animator, a)
+			return ok and track or nil
+		end
+
+		r.anims.sentar = carregar("sit", "SitAnim", 2506281703)
+		r.anims.braco = carregar("climb", "ClimbAnim", 507765644)
+		r.anims.tapa = carregar("toolslash", "ToolSlashAnim", 522635514)
+
+		if r.anims.sentar then
+			r.anims.sentar.Looped = true
+			r.anims.sentar:Play(0.2, 1)
+		end
+		if r.anims.braco then r.anims.braco.Looped = true end
+	end
+
+	for _, n in PERNAS do
+		local p = char[n]
+		r.pernas[p] = p.Transparency
+		p.Transparency = 1
+	end
+
+	local ignorar = { char }
+	for nome, arm in arms do
+		local upper, lower, hand = char[nome .. "UpperArm"], char[nome .. "LowerArm"], char[nome .. "Hand"]
+
+		local alvo = Instance.new("Part")
+		alvo.Name = "GorilaAlvo" .. nome
+		alvo.Anchored = true
+		alvo.CanCollide = false
+		alvo.CanQuery = false
+		alvo.CanTouch = false
+		alvo.Transparency = 1
+		alvo.Size = Vector3.one * 0.2
+		alvo.Position = hand.Position
+		alvo.Parent = workspace
+
+		local ik = Instance.new("IKControl")
+		ik.Type = Enum.IKControlType.Position
+		ik.ChainRoot = upper
+		ik.EndEffector = hand
+		ik.Target = alvo
+		ik.SmoothTime = 0
+		ik.Parent = hum
+
+		arm.alvo = alvo
+		arm.ombro = junta(upper, nome .. "Shoulder")
+		arm.tamanho = upper.Size.Y + lower.Size.Y + hand.Size.Y
+		arm.input, arm.plant = nil, nil
+		arm.drag = Vector2.zero
+		arm.ultimo = 0
+
+		table.insert(r.criados, alvo)
+		table.insert(r.criados, ik)
+		table.insert(ignorar, alvo)
+	end
+
+	local att = Instance.new("Attachment")
+	att.Parent = root
+	local align = Instance.new("AlignOrientation")
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.Attachment0 = att
+	align.MaxTorque = math.huge
+	align.Responsiveness = 40
+	align.CFrame = root.CFrame.Rotation
+	align.Parent = root
+	r.align = align
+	table.insert(r.criados, align)
+	table.insert(r.criados, att)
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = ignorar
+	params.RespectCanCollide = true
+	r.params = params
+
+	rig = r
+	return true
+end
+
+---------------------------------------------------------------- física
+connect(RunService.Heartbeat, function(dt)
+	local r = rig
+	if not r or r.hum.Health <= 0 or not r.root.Parent then return end
+
+	local cam = workspace.CurrentCamera
+	local look = cam.CFrame.LookVector
+	local right = cam.CFrame.RightVector
+	local frente = Vector3.yAxis:Cross(right).Unit
+
+	r.hum.PlatformStand = true
+	r.hum.AutoRotate = false
+	r.align.CFrame = CFrame.lookAt(Vector3.zero, frente)
+
+	local pitch = math.asin(math.clamp(look.Y, -1, 1))
+	r.waist.obj[r.waist.prop] = r.waist.orig * CFrame.Angles(math.clamp(pitch * 0.4, -0.6, 0.5), 0, 0)
+	r.neck.obj[r.neck.prop] = r.neck.orig * CFrame.Angles(math.clamp(pitch * 0.5, -0.8, 0.8), 0, 0)
+
+	local vel = r.root.AssemblyLinearVelocity
+	local grudado, empurrou = false, false
+	local escala = 400 / cam.ViewportSize.Y
+
+	for _, arm in arms do
+		local ombro = (r.torso.CFrame * arm.ombro.orig).Position
+		local alcance = arm.tamanho * ALCANCE
+		local destino
+
+		if arm.input then
+			if arm.plant and (arm.plant - ombro).Magnitude > alcance * 1.4 then
+				arm.plant = nil
+			end
+			if not arm.plant then
+				local hit = workspace:Raycast(ombro, look * alcance, r.params)
+				if hit then
+					arm.plant = hit.Position + hit.Normal * 0.15
+					if arm.side == 1 and r.anims.tapa then r.anims.tapa:Play(0.05, 5, 1.5) end
+				end
+			end
+			destino = arm.plant or (ombro + look * arm.tamanho)
+
+			local d = arm.drag * escala
+			if arm.plant then
+				grudado = true
+				if d.Magnitude > 0.5 then
+					local baixo = math.clamp(-look.Y, 0, 1)
+					vel += frente * (d.Y * (1 - 0.7 * baixo) * FORCA)
+					vel += Vector3.yAxis * (math.max(d.Y, 0) * (0.3 + baixo) * FORCA)
+					vel -= right * (d.X * FORCA * 0.5)
+					arm.ultimo = os.clock()
+					empurrou = true
+				end
+			end
+		else
+			destino = r.torso.CFrame:PointToWorldSpace(Vector3.new(arm.side * 1.1, -1.3, -1))
+		end
+
+		arm.drag = Vector2.zero
+		arm.alvo.Position = arm.plant or arm.alvo.Position:Lerp(destino, 1 - math.exp(-25 * dt))
+	end
+
+	-- braços que os outros veem
+	local braco = r.anims.braco
+	if braco then
+		if arms.Left.input or arms.Right.input then
+			local rapidez = os.clock() - math.max(arms.Left.ultimo, arms.Right.ultimo) < 0.25 and 1.5 or 0
+			if not braco.IsPlaying then
+				braco:Play(0.1, 3, rapidez)
+				r.rapidez = rapidez
+			elseif r.rapidez ~= rapidez then
+				braco:AdjustSpeed(rapidez)
+				r.rapidez = rapidez
+			end
+		elseif braco.IsPlaying then
+			braco:Stop(0.15)
+		end
+	end
+
+	if empurrou then
+		local h = Vector3.new(vel.X, 0, vel.Z)
+		if h.Magnitude > MAX_H then h = h.Unit * MAX_H end
+		r.root.AssemblyLinearVelocity = h + Vector3.yAxis * math.clamp(vel.Y, -100, MAX_V)
+	elseif grudado and os.clock() - math.max(arms.Left.ultimo, arms.Right.ultimo) > 0.25 then
+		-- mão parada segura o corpo (dá pra escalar)
+		r.root.AssemblyLinearVelocity = Vector3.yAxis * (workspace.Gravity * dt * 0.8)
+	end
+end)
+
+connect(RunService.Stepped, function()
+	local r = rig
+	if not r then return end
+	for _, lista in { PERNAS, BRACOS } do
+		for _, n in lista do
+			local p = r.char:FindFirstChild(n)
+			if p then p.CanCollide = false end
+		end
+	end
+end)
+
+-- mostra os braços em primeira pessoa
+RunService:BindToRenderStep("GorilaArms", Enum.RenderPriority.Camera.Value + 1, function()
+	local r = rig
+	if not r then return end
+	for _, n in BRACOS do
+		local p = r.char:FindFirstChild(n)
+		if p then p.LocalTransparencyModifier = 0 end
+	end
+end)
+
+---------------------------------------------------------------- ligar / desligar
+local function aoNascer(char)
+	task.wait(0.5)
+	if player.Character ~= char then return end
+	if montar(char) then
+		controlesPadrao(false)
+		aplicarCamera()
+	end
+end
+
+env.GorilaOff = function()
+	for _, c in conns do c:Disconnect() end
+	RunService:UnbindFromRenderStep("GorilaArms")
+	restaurar()
+	gui:Destroy()
+	controlesPadrao(true)
+	player.CameraMode = antigo.mode
+	player.CameraMinZoomDistance = 0.5
+	player.CameraMaxZoomDistance = antigo.max
+	player.CameraMinZoomDistance = antigo.min
+end
+
+connect(player.CharacterAdded, aoNascer)
+if player.Character then task.spawn(aoNascer, player.Character) end
